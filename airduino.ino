@@ -76,6 +76,9 @@ TO BE Tested (test it also inverting the begin order to the front engine):
   #define SERVOINPUT_DISABLE_PIN_CHECK
 #endif
 
+
+
+
 #if RC_TYPE == RC_ELRS
   #include <AlfredoCRSF.h>
   AlfredoCRSF crsf;
@@ -90,6 +93,7 @@ TO BE Tested (test it also inverting the begin order to the front engine):
 #include <Wire.h>
 #include <SPI.h>
 #include <SD.h>
+#include <SD_MMC.h>
 #include <MadgwickAHRS.h>
 
 #if IMU_BOARD == MPU6050_BOARD
@@ -148,18 +152,19 @@ Evaluate list:
 - Replace LSM6DS3 with ISM330DHCX_BOARD (DONE)
 */
 
-// #define DEBUG_MODE true
+#define DEBUG_MODE true
 // #define PRINT_PARAMETERS true
 // #define TEST_ENGINES true
+#define COLLECT_METRICS true
 
 
 
 #define GYRO_RATE 2000
 
 #if GYRO_RATE == 500
-  #define GYRO_DIVISOR 65.5
+  #define GYRO_DIVISOR 65.5f
 #elif GYRO_RATE == 2000
-  #define GYRO_DIVISOR 16.4
+  #define GYRO_DIVISOR 16.4f
 #endif
 
 
@@ -186,36 +191,36 @@ Evaluate list:
 #define SPEED_MAX_OUTPUT 1900
 #define SPEED_MIN_OUTPUT 1010
 
-#define LEVEL_FILTER_ALPHA 0.05
-#define LEVEL_GAIN_PITCH 3.0
-#define LEVEL_GAIN_ROLL  3.0
+#define LEVEL_FILTER_ALPHA 0.05f
+#define LEVEL_GAIN_PITCH 3.0f
+#define LEVEL_GAIN_ROLL  3.0f
 
-#define PID_P_GAIN_PITCH 1.1 //1.3
-#define PID_I_GAIN_PITCH 0.04 //0.004
-#define PID_D_GAIN_PITCH 10//16
+#define PID_P_GAIN_PITCH 1.1f //1.3
+#define PID_I_GAIN_PITCH 0.04f //0.004
+#define PID_D_GAIN_PITCH 10.0f//16
 
-#define PID_P_GAIN_ROLL 1.1 //0.8
-#define PID_I_GAIN_ROLL 0.04 //0.004 // 0.002 was ok , por regra de 3 deveria se 0.012 <- testar
-#define PID_D_GAIN_ROLL 10//15 8 12
+#define PID_P_GAIN_ROLL 1.1f //0.8
+#define PID_I_GAIN_ROLL 0.04f //0.004 // 0.002 was ok , por regra de 3 deveria se 0.012 <- testar
+#define PID_D_GAIN_ROLL 10.0f //15 8 12
 
 #define PID_P_GAIN_YAW 4 // 1
-#define PID_I_GAIN_YAW 0.01 //0.02//0.002//0.02
+#define PID_I_GAIN_YAW 0.01f //0.02//0.002//0.02
 #define PID_D_GAIN_YAW 0
 
 #define PID_P_GAIN_ALT 2
 
-#define PID_P_GAIN_ALT_VEL 50.0  
-#define PID_I_GAIN_ALT_VEL 10   
-#define PID_D_GAIN_ALT_VEL 0.1
+#define PID_P_GAIN_ALT_VEL 50.0f  
+#define PID_I_GAIN_ALT_VEL 10.0f   
+#define PID_D_GAIN_ALT_VEL 0.1f
 
 
 #define PID_I_MAX 400 //150
 #define PID_I_YAW_MAX 150 //150
 #define PID_YAW_MAX 250 //150
 
-#define REFERENCE_VOLTAGE  3.3    // Nano 33 IoT logic level
-#define BATTERY_R1  10000.0
-#define BATTERY_R2  2000.0
+#define REFERENCE_VOLTAGE  3.3f  // Nano 33 IoT logic level
+#define BATTERY_R1  10000.0f
+#define BATTERY_R2  2000.0f
 
 #define RC_MISSING_THRESHOLD 50
 
@@ -269,12 +274,23 @@ void dshotTask(void*);
       return (microSeconds / 4000.0f) * 100.0f;
     }
   #endif
+  
+  #define SD_SCK  3
+  #define SD_MISO 11
+  #define SD_MOSI A1
+
+  #define SDMMC_CLK  SD_SCK     // breakout SCK
+  #define SDMMC_CMD  SD_MOSI    // breakout MOSI
+  #define SDMMC_D0   SD_MISO    // breakout MISO
 #elif defined(ARDUINO_SAMD_NANO_33_IOT) || defined(ARDUINO_ARCH_SAMD)
   SAMD_PWM* esc1;
   SAMD_PWM* esc2;
   SAMD_PWM* esc3;
   SAMD_PWM* esc4;
 #endif
+
+
+
 
 const int SDA_PIN = A4; 
 const int SCL_PIN = A5;
@@ -346,6 +362,7 @@ int16_t gyro_internal_offset[3];
 float accel_offset[3];
 
 uint16_t telemetry_counter = 0;
+uint8_t log_counter = 0;
 bool telemetry_enabled = true;
 
 struct log {
@@ -413,8 +430,51 @@ float pid_p_pitch, pid_i_pitch, pid_d_pitch, pid_pitch_output, pitch_error, pitc
 float pid_max = 400; //400;
 
 String buf;
+char fdr_name[20];
 
 File fdr_file;
+
+#if defined(ARDUINO_NANO_ESP32) || defined(ARDUINO_ARCH_ESP32)
+  // Set the flight data record data queue
+  QueueHandle_t logQ;
+
+  // Set the logger task
+  void loggerTask(void*){
+    static  uint8_t buf[4096];
+    size_t n = 0, written;
+    int tries = 0;
+    
+    uint32_t lastFlush = millis();
+    decltype(flightLog) rec;
+    while(true){
+      if (xQueueReceive(logQ,&rec,pdMS_TO_TICKS(5))==pdTRUE){
+        if(n+sizeof(rec) > sizeof(buf)){
+          written=fdr_file.write(buf,n); //write to the file
+          // Serial.printf("Written:%d\n",written);
+          if (written == 0) {
+            tries++;
+            vTaskDelay(pdMS_TO_TICKS(2));
+            if (tries == 3) { 
+              Serial.printf("REOPEN\n");
+              fdr_file.close(); 
+              fdr_file = SD_MMC.open(fdr_name, FILE_APPEND); 
+              tries=0;
+            }
+          }
+          if (written != n) Serial.printf("write fail w=%d errno=%d\n", (int)written, errno);
+          n=0; //reset buffer position
+        }
+        memcpy(buf+n,&rec,sizeof(rec)); //Append record to the buffer
+        n+= sizeof(rec); //Increment the position   
+      }
+      //Flush the file every 1s
+      if (millis() - lastFlush > 1000 ){
+        fdr_file.flush();
+        lastFlush = millis();
+      }
+    }
+  }
+#endif
 
 
 void setup() {
@@ -429,7 +489,11 @@ void setup() {
     auto r2 = esc2.begin(); Serial.println(r2.success ? "esc2 ok" : "esc2 FAIL");
     auto r3 = esc3.begin(); Serial.println(r3.success ? "esc3 ok" : "esc3 FAIL");
     auto r4 = esc4.begin(); Serial.println(r4.success ? "esc4 ok" : "esc4 FAIL");
-    xTaskCreatePinnedToCore(dshotTask, "dshot", 4096, NULL, 3, NULL, 0);
+    // xTaskCreatePinnedToCore(dshotTask, "dshot", 4096, NULL, 3, NULL, 0);
+    esc1.sendThrottle(0);
+    esc2.sendThrottle(0);
+    esc3.sendThrottle(0);
+    esc4.sendThrottle(0);
     #else
       esc1 = new ESP32_FAST_PWM(pinESC1, frequency, 0.0f, 0, resolution);
       if (esc1) esc1->setPWM_DCPercentage_manual(pinESC1, usToDuty(1000));
@@ -443,6 +507,10 @@ void setup() {
       esc4 = new ESP32_FAST_PWM(pinESC4, frequency, 0.0f, 3, resolution);
       if (esc4) esc4->setPWM_DCPercentage_manual(pinESC4, usToDuty(1000));
     #endif
+
+    //Blackbox (FDR) -- Section
+    logQ = xQueueCreate(64,sizeof(flightLog));
+    xTaskCreatePinnedToCore(loggerTask, "blackbox", 6144, NULL, 2, NULL, 0);
     
   #elif defined(ARDUINO_SAMD_NANO_33_IOT) || defined(ARDUINO_ARCH_SAMD)
     esc1 = new SAMD_PWM(pinESC1, 250.0f, 25.0f);
@@ -472,8 +540,10 @@ void setup() {
   //115200
   // Start HC-05 serial comm
   #if RC_TYPE == RC_ELRS
+    // Serial1.setRxBufferSize(1024);
     Serial1.begin(CRSF_BAUDRATE, SERIAL_8N1, D0, D1);
     crsf.begin(Serial1);
+    xTaskCreatePinnedToCore(crsfTask, "crsf", 4096, NULL, 3, NULL, 0);  // priority 3 > logger's 1
   #else
     rf_throttle.attach();
     rf_pitch.attach();
@@ -498,8 +568,8 @@ void setup() {
 
   // Start I2C communication
   Wire.begin();
-  Wire.setClock(400000);
-  // Wire.setClock(1000);
+  // Wire.setClock(400000);
+  Wire.setClock(1000000);
   // Wire.setWireTimeout(3000, true); //Only available on AVR based arduino
 
   // Setup IMU Board
@@ -549,20 +619,45 @@ void setup() {
   filter.begin(250);
   
   Serial.print("Starting loop\n");
-  // Serial.print("Pitch Gyro, Roll Gyro, Yaw Gyro, Pitch Angle, Roll Angle, Yaw angle, Desired Speed, Pitch Error, Roll Error, Yaw Error, Speed Rear Left, Speed Rear Right,	Speed Front Left, Speed Front Right, i_pitch, i_roll, i_yaw");
   Serial.print("\n");
 
-  //Setup SD card
-  // if(!SD.begin(4)){
+  // Setup SD card
+  // SD.h implementation
+  // SPI.begin(SD_SCK, SD_MISO, SD_MOSI, A7);
+  // if(!SD.begin(A7,SPI,16000000)){
   //   Serial.println(F("SD initialization failed!"));
   //   while(1); // voltar
   // }else{}
   // Serial.println("SD initialization done.");
+  if (!SD_MMC.setPins(SDMMC_CLK, SDMMC_CMD, SDMMC_D0)) {
+    Serial.println("SD_MMC setPins failed");
+    while(1);
+  }
+  if (!SD_MMC.begin("/sdcard", true, false, 20000)) {
+    Serial.println("SD_MMC mount failed");
+    while(1);
+  }
+
+  Serial.printf("Card type %d, size %llu MB\n",
+                SD_MMC.cardType(), SD_MMC.cardSize() / (1024ULL * 1024ULL));
+  
+  int idx = 0;
+  do {
+    snprintf(fdr_name, sizeof(fdr_name), "/fdr%03d.log", idx++);
+  } while (SD_MMC.exists(fdr_name) && idx < 1000);
+
+  if (idx >= 1000) {
+    Serial.println(F("No free log slots"));
+    while (1);
+  }
 
   //Open flight record file
-  // fdr_file = SD.open("fdr3.csv",FILE_WRITE);
-  // fdr_file.println("gyro_pitch,gyro_roll,gyro_yaw,angle_pitch,angle_roll,angle_yaw,throttle,stick_pitch,stick_roll,error_pitch,error_roll,error_yaw,leftRear,rightRear,leftFront,rightFront,pid_i_pitch,pid_i_roll,pid_i_yaw");
-  // fdr_file.flush();    
+  fdr_file = SD_MMC.open(fdr_name, FILE_WRITE);
+  if(!fdr_file){
+    Serial.println(F("FDR File open failed"));
+    while(1);
+  }
+
       Serial.printf("Reset reason: %d\n",
                   (int)esp_reset_reason());
 }
@@ -570,7 +665,7 @@ void setup() {
 void loop() {
   buf="";
   processIMUData();
-  readRC();
+  // readRC();
 
   if(!isRCSignalLost()){
 
@@ -648,6 +743,7 @@ void loop() {
 
 
           flightLog.altitude_setpoint = altitude_setpoint;
+          flightLog.altitude_vel_setpoint = altitude_vel_setpoint;
           float dt_loop = 0.004f;
           pid_p_alt = alt_vel_error * PID_P_GAIN_ALT_VEL;
           pid_i_alt += alt_vel_error * PID_I_GAIN_ALT_VEL * dt_loop;
@@ -779,7 +875,7 @@ void loop() {
     }
   #endif
 
-  #ifdef PRINT_PARAMETERS
+  #ifdef COLLECT_METRICS
     flightLog.rc_engine_speed = engineSpeed;
     flightLog.rc_pitch = pitchAngle;
     flightLog.rc_roll = rollAngle;
@@ -835,8 +931,13 @@ void loop() {
 
   #endif
 
-  #if RC_TYTE == RC_ELRS
-    sendTelemetry();
+  #if RC_TYPE == RC_ELRS
+    telemetry_counter++;
+    if (telemetry_counter >= 25 ) {
+        telemetry_counter = 0;
+        // xQueueSend(logQ,&flightLog,0);
+        sendTelemetry();
+    }
   #else
     if (telemetry_enabled){
       telemetry_counter++;
@@ -846,14 +947,23 @@ void loop() {
       }
     }
   #endif
-  
-
-  while(micros() - loop_timer < 4000 );                                      //We wait until 4000us are passed. // VOLTAR
-  #ifdef DEBUG_MODE
+  #if defined(ARDUINO_NANO_ESP32) || defined(ARDUINO_ARCH_ESP32)
+    if (++log_counter >= 0) {            // 250 Hz / 5 = 50 Hz
+      log_counter = 0;
+      xQueueSend(logQ,&flightLog,0);
+    }
+  #endif
+    #ifdef DEBUG_MODE
     Serial.print("\nLoop Timer:");
     Serial.print(micros() - loop_timer);
     Serial.print("\n");
   #endif
+  while(micros() - loop_timer < 4000 );                                      //We wait until 4000us are passed. // VOLTAR
+  // #ifdef DEBUG_MODE
+  //   Serial.print("\nLoop Timer:");
+  //   Serial.print(micros() - loop_timer);
+  //   Serial.print("\n");
+  // #endif
   loop_timer = micros();
   
   // comment out writing to file, as it could impact on the loop frquency
@@ -868,6 +978,10 @@ void disableEngines(){
       escThrottle[1] = 0;
       escThrottle[2] = 0;
       escThrottle[3] = 0;
+      esc1.sendThrottle(escThrottle[0]);
+      esc2.sendThrottle(escThrottle[1]);
+      esc3.sendThrottle(escThrottle[2]);
+      esc4.sendThrottle(escThrottle[3]);
     #else
       esc1->setPWM_DCPercentage_manual(pinESC1, usToDuty(1000));
       esc2->setPWM_DCPercentage_manual(pinESC2, usToDuty(1000));
@@ -904,7 +1018,7 @@ void setAllEnginesSpeed(int speed){
   roll_error  = roll_gyro_desired - gyro_filtered[0];
   yaw_error = yaw_gyro_desired - gyro_filtered[2];
 
-  #ifdef PRINT_PARAMETERS
+  #ifdef COLLECT_METRICS
     flightLog.error_pitch = pitch_error;
     flightLog.error_roll = roll_error;
     flightLog.error_yaw = yaw_error;
@@ -1058,7 +1172,11 @@ void setAllEnginesSpeed(int speed){
       escThrottle[0] = constrain(map(leftRear,1000,2000,48,2047),48, 2047);
       escThrottle[1] = constrain(map(rightRear,1000,2000,48,2047),48, 2047);
       escThrottle[2] = constrain(map(leftFront,1000,2000,48,2047),48, 2047);
-      escThrottle[3] = constrain(map(rightFront,1000,2000,48,2047),48, 2047);  
+      escThrottle[3] = constrain(map(rightFront,1000,2000,48,2047),48, 2047);
+      esc1.sendThrottle(escThrottle[0]);
+      esc2.sendThrottle(escThrottle[1]);
+      esc3.sendThrottle(escThrottle[2]);
+      esc4.sendThrottle(escThrottle[3]);
     #else
       //Rear engines
       esc1->setPWM_DCPercentage_manual(pinESC1, usToDuty(leftRear));
@@ -1078,7 +1196,7 @@ void setAllEnginesSpeed(int speed){
     esc4->setPWM(pinESC4,250.0f,rightFront/40.0f);
   #endif
 
-  #ifdef PRINT_PARAMETERS
+  #ifdef COLLECT_METRICS
     
     flightLog.i_pitch = pid_i_pitch;
     flightLog.i_roll = pid_i_roll;
@@ -1132,7 +1250,6 @@ void resetWire(){
 }
 
 void setupBarometerBoard(){
-  // delay(5000);
   
   #ifdef BARO_DISABLED
     return;
@@ -1513,7 +1630,7 @@ void estimateAltitude(){
     // float a_net = (filtered_a_up_g - 1.0f) * 9.81f;  // strip gravity -> net vertical accel, m/s^2
     float a_net = (filtered_a_up_g - refG) * 9.81f; 
     // a_net-=refG;
-    #ifdef PRINT_PARAMETERS
+    #ifdef COLLECT_METRICS
       flightLog.a_net = a_net;
       // flightLog.raw_pressure= raw_pressure;
     #endif
@@ -1555,7 +1672,7 @@ bool readBarometer(bool force){
     #if BARO_BOARD == BARO_BMP388
       current_raw_altitude =  bmp.readAltitudeM() - ground_altitude;
       temperature = bmp.readTempC();
-      #ifdef PRINT_PARAMETERS
+      #ifdef COLLECT_METRICS
         raw_pressure = bmp.readPressPa() / 100;
         flightLog.raw_pressure= raw_pressure;
         flightLog.temperature = temperature;
@@ -1570,8 +1687,8 @@ bool readBarometer(bool force){
       }
       current_raw_altitude = bmp.readAltitude(SEALEVELPRESSURE_HPA) - ground_altitude;
       temperature = bmp.readTemperature();
-      #ifdef PRINT_PARAMETERS
-        flightLog.raw_pressure= bmp.readPressure();
+      #ifdef COLLECT_METRICS
+        // flightLog.raw_pressure= bmp.readPressure();
         flightLog.temperature = temperature;
       #endif
     #endif
@@ -1881,7 +1998,7 @@ void processIMUData(){
   last_ay_raw = ay_raw;
   last_az_raw = az_raw;
 
-  #ifdef PRINT_PARAMETERS
+  #ifdef COLLECT_METRICS
     flightLog.gyro_pitch = gyro_filtered[1];
     flightLog.gyro_roll = gyro_filtered[2];
     flightLog.gyro_yaw = gyro_filtered[0];
@@ -2020,3 +2137,11 @@ float mapCrsfDeadzone(float rawValue, float maxRate, float deadzone) {
     return (axis > -deadzone && axis < deadzone) ? 0 : axis * maxRate;;    
 }
 
+
+void crsfTask(void*) {
+  for (;;) {
+    // crsf.update();
+    readRC();
+    vTaskDelay(4);   // 1 ms tick, frames arrive every 2-4 ms
+  }
+}
