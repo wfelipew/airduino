@@ -167,7 +167,7 @@ Evaluate list:
 */
 
 // #define DEBUG_MODE true
-#define PRINT_PARAMETERS true
+// #define PRINT_PARAMETERS true
 // #define TEST_ENGINES true
 #define COLLECT_METRICS true
 
@@ -178,7 +178,8 @@ Evaluate list:
 #if GYRO_RATE == 500
   #define GYRO_DIVISOR 65.5f
 #elif GYRO_RATE == 2000
-  #define GYRO_DIVISOR 16.4f
+  // #define GYRO_DIVISOR 16.4f
+  #define GYRO_DIVISOR 14.286f
 #endif
 
 
@@ -201,6 +202,11 @@ Evaluate list:
 #define PID_TAKEOFF_THRESHOLD 1100
 #define MAX_RATE_SETPOINT_DPS 164
 
+#define LOOP_TIME 2000 //US
+#define LOOP_TIME_S (LOOP_TIME / 1000000.0f)
+#define LOOP_FREQUENCY 1000000.0f/LOOP_TIME
+#define LOOP_TIME_PID_RATE_SCALE (LOOP_TIME / 4000.0f)   // 1.0 at 250 Hz, the initial tune
+
 #define SPEED_LIMIT_RAW 1800
 #define SPEED_MAX_OUTPUT 1900
 #define SPEED_MIN_OUTPUT 1010
@@ -209,16 +215,16 @@ Evaluate list:
 #define LEVEL_GAIN_PITCH 3.0f
 #define LEVEL_GAIN_ROLL  3.0f
 
-#define PID_P_GAIN_PITCH 1.1f //1.3
-#define PID_I_GAIN_PITCH 0.04f //0.004
-#define PID_D_GAIN_PITCH 10.0f//16
+#define PID_P_GAIN_PITCH 1.2f //1.1f //1.3
+#define PID_I_GAIN_PITCH (0.04f * LOOP_TIME_PID_RATE_SCALE)//0.004
+#define PID_D_GAIN_PITCH (14.0f / LOOP_TIME_PID_RATE_SCALE) //10.0f//16
 
-#define PID_P_GAIN_ROLL 1.1f //0.8
-#define PID_I_GAIN_ROLL 0.04f //0.004 // 0.002 was ok , por regra de 3 deveria se 0.012 <- testar
-#define PID_D_GAIN_ROLL 10.0f //15 8 12
+#define PID_P_GAIN_ROLL 1.2f //0.8
+#define PID_I_GAIN_ROLL (0.04f * LOOP_TIME_PID_RATE_SCALE) //0.004 // 0.002 was ok with bad esc
+#define PID_D_GAIN_ROLL (14.0f / LOOP_TIME_PID_RATE_SCALE) //15 8 12
 
 #define PID_P_GAIN_YAW 4 // 1
-#define PID_I_GAIN_YAW 0.01f //0.02//0.002//0.02
+#define PID_I_GAIN_YAW (0.01f * LOOP_TIME_PID_RATE_SCALE) //0.02//0.002//0.02
 #define PID_D_GAIN_YAW 0
 
 #define PID_P_GAIN_ALT 2
@@ -653,7 +659,7 @@ void setup() {
 
   calibrateGRefOffset();
   // Setup madgwick filter
-  filter.begin(250);
+  filter.begin(LOOP_FREQUENCY);
   
   Serial.print("Starting loop\n");
   Serial.print("\n");
@@ -674,7 +680,8 @@ void setup() {
     Serial.println("SD_MMC setPins failed");
     while(1);
   }
-  if (!SD_MMC.begin("/sdcard", true, false, 4000)) {
+  // if (!SD_MMC.begin("/sdcard", true, false, 4000)) {
+  if (!SD_MMC.begin("/sdcard", true, false)) {
   // if (!SD_MMC.begin("/sdcard", true, false, 20000)) {
     Serial.println("SD_MMC mount failed");
     while(1);
@@ -764,7 +771,7 @@ void loop() {
           
           // If absolut climb rate (RC control) out of 0, increase the altitude setpoint (why 0.02)
           if (fabs(climb) > 0.01){
-            altitude_setpoint += climb * 0.002;
+            altitude_setpoint += climb * (0.002f * LOOP_TIME_PID_RATE_SCALE);
           }
 
           //Dont allow the altitude setpoint to be higher the 1.5m than the current altitue
@@ -786,7 +793,7 @@ void loop() {
 
           flightLog.altitude_setpoint = altitude_setpoint;
           flightLog.altitude_vel_setpoint = altitude_vel_setpoint;
-          float dt_loop = 0.004f;
+          float dt_loop = LOOP_TIME_S;
           pid_p_alt = alt_vel_error * PID_P_GAIN_ALT_VEL;
           pid_i_alt += alt_vel_error * PID_I_GAIN_ALT_VEL * dt_loop;
           pid_i_alt = constrain(pid_i_alt, 1100, 1700);
@@ -865,6 +872,7 @@ void loop() {
       stick_arm_count=0;
     }
   }else if(master_state==STATE_STARTING ){
+    digitalWrite(LED_BLUE, LOW);
     if(!gyroCalibrationDone)
       calibrateOffset();
 
@@ -890,11 +898,14 @@ void loop() {
     last_altitude_estimate = 0;
     
     master_state=STATE_ON;
+    digitalWrite(LED_BLUE, HIGH);
+    digitalWrite(LED_GREEN, LOW);
   }else if(master_state==STATE_ON && engineSpeed<1040 && (MAX_RATE_SETPOINT_DPS +yawAngle ) <= 20 ){
     stick_arm_count++;
     if(stick_arm_count>100){
       pid_i_alt = 1000;
       master_state=STATE_OFF;
+      digitalWrite(LED_GREEN, HIGH);
       stick_arm_count=0;
     }
   }else{
@@ -935,41 +946,49 @@ void loop() {
     // if(micros() - log_timer > 100000 ){
       if(true ){
       char buffer[300];
-      sprintf(buffer,"%d,%f,%f,%f,%f,%f,%f,%d,%f,%f,%f,%f,%d,%f,%f,%f,%d,%f,%f", flightLog.master_state,
-                                                flightLog.gyro_pitch,
-                                                flightLog.gyro_roll,
-                                                flightLog.gyro_yaw,
-                                                flightLog.angle_pitch,
-                                                flightLog.angle_roll,
-                                                flightLog.angle_yaw,
-                                                flightLog.rc_engine_speed,
-                                                flightLog.rc_pitch,
-                                                flightLog.rc_roll,
-                                                flightLog.rc_yaw,
-                                                flightLog.batteryVin,
-                                                flightLog.rcLost,
-                                                flightLog.altitude,
-                                                flightLog.vertical_speed,
-                                                flightLog.ground_altitude,
-                                                flightLog.toogleSwitch,
-                                                flightLog.rc_vspeed_raw,
-                                                flightLog.a_net);
-      // sprintf(buffer,"%f,%f,%f,%f,%f,%f,%f,%d,%f,%f,%f,%d,%f,%f",
-      //                                           flightLog.altitude_raw,   
-      //                                           flightLog.altitude,
-      //                                           flightLog.alt_estimate,
-      //                                           flightLog.vertical_speed,
-      //                                           flightLog.raw_pressure,
-      //                                           flightLog.a_net,
-      //                                           flightLog.altitude_setpoint,
+      // sprintf(buffer,"%d,%f,%f,%f,%f,%f,%f,%d,%f,%f,%f,%f,%d,%f,%f,%f,%d,%f,%f", flightLog.master_state,
+      //                                           flightLog.gyro_pitch,
+      //                                           flightLog.gyro_roll,
+      //                                           flightLog.gyro_yaw,
+      //                                           flightLog.angle_pitch,
+      //                                           flightLog.angle_roll,
+      //                                           flightLog.angle_yaw,
       //                                           flightLog.rc_engine_speed,
+      //                                           flightLog.rc_pitch,
+      //                                           flightLog.rc_roll,
+      //                                           flightLog.rc_yaw,
+      //                                           flightLog.batteryVin,
+      //                                           flightLog.rcLost,
+      //                                           flightLog.altitude,
+      //                                           flightLog.vertical_speed,
+      //                                           flightLog.ground_altitude,
+      //                                           flightLog.toogleSwitch,
       //                                           flightLog.rc_vspeed_raw,
-      //                                           flightLog.rc_vspeed_filtered,
-      //                                           flightLog.bias,
-      //                                           flightLog.toogle_altitude_hold,
-      //                                           flightLog.temperature,
-      //                                           flightLog.batteryVin
-      //                                           );
+      //                                           flightLog.a_net);
+        // sprintf(buffer,"%d,%f,%f,%f,%f,%f,%f", flightLog.master_state,
+        //                                         flightLog.gyro_pitch,
+        //                                         flightLog.gyro_roll,
+        //                                         flightLog.gyro_yaw,
+        //                                         flightLog.angle_pitch,
+        //                                         flightLog.angle_roll,
+        //                                         flightLog.angle_yaw
+        //                                         );                                                
+      sprintf(buffer,"%f,%f,%f,%f,%f,%f,%f,%d,%f,%f,%f,%d,%f,%f",
+                                                flightLog.altitude_raw,   
+                                                flightLog.altitude,
+                                                flightLog.alt_estimate,
+                                                flightLog.vertical_speed,
+                                                flightLog.raw_pressure,
+                                                flightLog.a_net,
+                                                flightLog.altitude_setpoint,
+                                                flightLog.rc_engine_speed,
+                                                flightLog.rc_vspeed_raw,
+                                                flightLog.rc_vspeed_filtered,
+                                                flightLog.bias,
+                                                flightLog.toogle_altitude_hold,
+                                                flightLog.temperature,
+                                                flightLog.batteryVin
+                                                );
       Serial.println(buffer);
       log_timer = micros();
     }
@@ -1003,7 +1022,7 @@ void loop() {
     Serial.print(micros() - loop_timer);
     Serial.print("\n");
   #endif
-  while(micros() - loop_timer < 4000 );                                      //We wait until 4000us are passed. // VOLTAR
+  while(micros() - loop_timer < LOOP_TIME );                                      //We wait until 4000us are passed. // VOLTAR
   // #ifdef DEBUG_MODE
   //   Serial.print("\nLoop Timer:");
   //   Serial.print(micros() - loop_timer);
@@ -1447,12 +1466,6 @@ void setupBoard()
           delay(10);
           // while (1);
       }
-      // if (!myISM.begin(SPI_IMU_CS)) { //
-      // // if (!myISM.begin(SPI, SPISettings(4000000, MSBFIRST, SPI_MODE3), SPI_IMU_CS)) {
-
-      //     Serial.println("IMU failed to initialize. SPI");
-      //     // while (1);
-      // }
     #endif
 
     // 1. Match your 416Hz ODR and 50Hz Cutoff Filter natively
@@ -1462,9 +1475,13 @@ void setupBoard()
     myISM.setDeviceConfig();
 	  myISM.setBlockDataUpdate();
 
-    myISM.setGyroDataRate(ISM_GY_ODR_416Hz);
-    myISM.setAccelDataRate(ISM_XL_ODR_416Hz);
-
+    #if LOOP_TIME == 2000
+      myISM.setGyroDataRate(ISM_GY_ODR_833Hz);
+      myISM.setAccelDataRate(ISM_XL_ODR_833Hz);
+    #elif LOOP_TIME == 4000
+      myISM.setGyroDataRate(ISM_GY_ODR_416Hz);
+      myISM.setAccelDataRate(ISM_XL_ODR_416Hz);
+    #endif
 
     // Set ranges to scale 
     myISM.setGyroFullScale(ISM_2000dps);
@@ -1481,11 +1498,15 @@ void setupBoard()
     myISM.setAccelFilterLP2();
 
     // 4. Set the Accelerometer bandwidth to ODR / 100 (~4.16Hz) to clean motor vibrations
-    myISM.setAccelSlopeFilter(ISM_LP_ODR_DIV_100); 
+    #if LOOP_TIME == 2000
+      myISM.setAccelSlopeFilter(ISM_LP_ODR_DIV_200);
+    #elif LOOP_TIME == 4000
+      myISM.setAccelSlopeFilter(ISM_LP_ODR_DIV_100); 
+    #endif
 
-    accel_offset[0] = 82; //55;
-    accel_offset[1] = -275; //74; 
-    accel_offset[2] = 18; //34;
+    accel_offset[0] = 61;//82; //55;
+    accel_offset[1] = -336; //-275; //74; 
+    accel_offset[2] = 15; //18; //34;
 
     // if (!ism330dhcx.begin_I2C(0x6B)) {
     //   Serial.println("Failed to find ISM330DHCX chip");
@@ -1618,12 +1639,12 @@ void readBatteryVoltage(){
   batteryVin = batteryVinRaw * (BATTERY_R1 + BATTERY_R2) / BATTERY_R2;
   if(batteryVin < 10.5f ){ 
     digitalWrite(LED_RED, LOW);
-    digitalWrite(LED_GREEN, HIGH);
-    digitalWrite(LED_BLUE, HIGH);
+    // digitalWrite(LED_GREEN, HIGH);
+    // digitalWrite(LED_BLUE, HIGH);
   }else{
     digitalWrite(LED_RED, HIGH);
-    digitalWrite(LED_GREEN, HIGH);
-    digitalWrite(LED_BLUE, HIGH);
+    // digitalWrite(LED_GREEN, HIGH);
+    // digitalWrite(LED_BLUE, HIGH);
   }
 
 }
@@ -1672,7 +1693,8 @@ void estimateAltitude(){
    
     // Read barometer if available
     if(readBarometer()){
-      unsigned long current_time = baro_isr_micros;
+      // unsigned long current_time = baro_isr_micros;
+      unsigned long current_time = micros();
       if(last_baro_read == 0) {
         last_baro_read = current_time;
         alt_estimate = current_altitude;
