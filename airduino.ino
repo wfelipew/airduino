@@ -25,6 +25,10 @@ to 48. Set the RMT_TX_BUFFER_SYMBOLS = 48 on the "dshot_definitions.h".
 If not set, only 2 motor will work.
 ###########################################
 
+############### FOR BMP581 ################
+Replace the pow() with powf() on the adafruit lib to increase the performance
+###########################################
+
 TO BE Tested (test it also inverting the begin order to the front engine):
 1. revert it back to 64
 2. flash it
@@ -51,13 +55,20 @@ TO BE Tested (test it also inverting the begin order to the front engine):
 
 #define RC_TYPE RC_ELRS
 
+#define PROTOCOL_I2C 0
+#define PROTOCOL_SPI 1
+
 // #define BARO_BOARD BARO_BMP581
 #define BARO_BOARD BARO_BMP581
+#define BARO_PROTOCOL PROTOCOL_SPI 
 #define ESC_PROTOCOL_DSHOT 1
 
 // #define BARO_DISABLED 1
 
+
+
 #define IMU_BOARD ISM330DHCX_BOARD
+#define IMU_PROTOCOL PROTOCOL_SPI 
 // #define IMU_BOARD MPU6050_BOARD
 
 
@@ -104,10 +115,13 @@ TO BE Tested (test it also inverting the begin order to the front engine):
   #include "SparkFunLSM6DS3.h"
   LSM6DS3 myIMU(I2C_MODE, 0x6A);
 #elif IMU_BOARD == ISM330DHCX_BOARD
-  // #include <Adafruit_ISM330DHCX.h>
-  // Adafruit_ISM330DHCX ism330dhcx;
   #include "SparkFun_ISM330DHCX.h"
-  SparkFun_ISM330DHCX myISM;
+  #if IMU_PROTOCOL == PROTOCOL_I2C
+    SparkFun_ISM330DHCX myISM;
+  #elif IMU_PROTOCOL == PROTOCOL_SPI
+    SparkFun_ISM330DHCX_SPI myISM;
+  #endif
+
 #endif
 
 #define RAD_TO_DEG_MULT 57.295779513f 
@@ -152,8 +166,8 @@ Evaluate list:
 - Replace LSM6DS3 with ISM330DHCX_BOARD (DONE)
 */
 
-#define DEBUG_MODE true
-// #define PRINT_PARAMETERS true
+// #define DEBUG_MODE true
+#define PRINT_PARAMETERS true
 // #define TEST_ENGINES true
 #define COLLECT_METRICS true
 
@@ -171,14 +185,14 @@ Evaluate list:
 #define MPU6050_ADDRESS 0x68
 #define BARO_INT_PIN 2 //MPU6050 Interrupt pin
 
-#define pinESC1 D5 //leftRear
-#define pinESC2 D6 //rightRear
-#define pinESC3 D9 //leftFront
-#define pinESC4 D10 //rightFront
+#define pinESC1 D12 //leftRear
+#define pinESC2 A0 //rightRear
+#define pinESC3 D11 //leftFront
+#define pinESC4 A1 //rightFront
 
 #define pinButton 3
-#define pinBattery A2
-#define pinBatteryLED A3
+#define pinBattery A4
+#define pinBatteryLED B0
 
 #define testSpeed 0
 
@@ -275,13 +289,16 @@ void dshotTask(void*);
     }
   #endif
   
-  #define SD_SCK  3
-  #define SD_MISO 11
-  #define SD_MOSI A1
+  #define SPI_SCK  D4
+  #define SPI_MISO D6
+  #define SPI_MOSI D5
 
-  #define SDMMC_CLK  SD_SCK     // breakout SCK
-  #define SDMMC_CMD  SD_MOSI    // breakout MOSI
-  #define SDMMC_D0   SD_MISO    // breakout MISO
+  #define SPI_IMU_CS D7
+  #define SPI_BARO_CS D8
+
+  #define SDMMC_CLK  D13     // breakout SCK
+  #define SDMMC_CMD  D10    // breakout MOSI
+  #define SDMMC_D0   D9    // breakout MISO
 #elif defined(ARDUINO_SAMD_NANO_33_IOT) || defined(ARDUINO_ARCH_SAMD)
   SAMD_PWM* esc1;
   SAMD_PWM* esc2;
@@ -292,7 +309,7 @@ void dshotTask(void*);
 
 
 
-const int SDA_PIN = A4; 
+const int SDA_PIN = A5; 
 const int SCL_PIN = A5;
 
 int rc_missing_count = 0;
@@ -494,6 +511,15 @@ void setup() {
     esc2.sendThrottle(0);
     esc3.sendThrottle(0);
     esc4.sendThrottle(0);
+
+    pinMode(LED_RED, OUTPUT);
+    pinMode(LED_GREEN, OUTPUT);
+    pinMode(LED_BLUE, OUTPUT);
+
+    digitalWrite(LED_RED, HIGH);
+    digitalWrite(LED_GREEN, HIGH);
+    digitalWrite(LED_BLUE, HIGH);
+
     #else
       esc1 = new ESP32_FAST_PWM(pinESC1, frequency, 0.0f, 0, resolution);
       if (esc1) esc1->setPWM_DCPercentage_manual(pinESC1, usToDuty(1000));
@@ -510,7 +536,10 @@ void setup() {
 
     //Blackbox (FDR) -- Section
     logQ = xQueueCreate(64,sizeof(flightLog));
-    xTaskCreatePinnedToCore(loggerTask, "blackbox", 6144, NULL, 2, NULL, 0);
+    xTaskCreatePinnedToCore(loggerTask, "blackbox", 6144, NULL, 1, NULL, 0);
+    
+    //battery reader task
+    xTaskCreatePinnedToCore(batteryTask, "battery", 2048, NULL, 2, NULL, 0);
     
   #elif defined(ARDUINO_SAMD_NANO_33_IOT) || defined(ARDUINO_ARCH_SAMD)
     esc1 = new SAMD_PWM(pinESC1, 250.0f, 25.0f);
@@ -537,11 +566,13 @@ void setup() {
 
   // Start serial communication
   Serial.begin(230400);
-  //115200
+  // Enale it to get Arduino debug info on serial
+  // Serial.setDebugOutput(true);
+
   // Start HC-05 serial comm
   #if RC_TYPE == RC_ELRS
     // Serial1.setRxBufferSize(1024);
-    Serial1.begin(CRSF_BAUDRATE, SERIAL_8N1, D0, D1);
+    Serial1.begin(CRSF_BAUDRATE, SERIAL_8N1, A2, A3);
     crsf.begin(Serial1);
     xTaskCreatePinnedToCore(crsfTask, "crsf", 4096, NULL, 3, NULL, 0);  // priority 3 > logger's 1
   #else
@@ -563,7 +594,7 @@ void setup() {
   // Battery stuff
   analogReadResolution(12);
   batteryADC = (float)analogRead(pinBattery);
-  pinMode(pinBatteryLED, OUTPUT);
+  // pinMode(pinBatteryLED, OUTPUT);
   
 
   // Start I2C communication
@@ -572,9 +603,15 @@ void setup() {
   Wire.setClock(1000000);
   // Wire.setWireTimeout(3000, true); //Only available on AVR based arduino
 
-  // Setup IMU Board
-  // delay(10000);
+  // Setup SPI
+  pinMode(SPI_IMU_CS, OUTPUT);
+  digitalWrite(SPI_IMU_CS, HIGH);
+  pinMode(SPI_BARO_CS, OUTPUT);
+  digitalWrite(SPI_BARO_CS, HIGH);
+  SPI.begin(SPI_SCK, SPI_MISO, SPI_MOSI,-1);
+
   Serial.println("Starting setup");
+  
   setupBoard();
   setupBarometerBoard();
   delay(5);
@@ -621,6 +658,8 @@ void setup() {
   Serial.print("Starting loop\n");
   Serial.print("\n");
 
+
+
   // Setup SD card
   // SD.h implementation
   // SPI.begin(SD_SCK, SD_MISO, SD_MOSI, A7);
@@ -629,11 +668,14 @@ void setup() {
   //   while(1); // voltar
   // }else{}
   // Serial.println("SD initialization done.");
+
+  
   if (!SD_MMC.setPins(SDMMC_CLK, SDMMC_CMD, SDMMC_D0)) {
     Serial.println("SD_MMC setPins failed");
     while(1);
   }
-  if (!SD_MMC.begin("/sdcard", true, false, 20000)) {
+  if (!SD_MMC.begin("/sdcard", true, false, 4000)) {
+  // if (!SD_MMC.begin("/sdcard", true, false, 20000)) {
     Serial.println("SD_MMC mount failed");
     while(1);
   }
@@ -804,7 +846,10 @@ void loop() {
     }
   }
 
-  readBatteryVoltage();
+  #if !defined(ARDUINO_NANO_ESP32)
+    readBatteryVoltage();
+    Serial.println("HERE BATTERY");
+  #endif
 
   //Master Switch control
     // Serial.print("Ch1 (Roll): ");      Serial.print(rollAngle_raw);
@@ -890,41 +935,41 @@ void loop() {
     // if(micros() - log_timer > 100000 ){
       if(true ){
       char buffer[300];
-      // sprintf(buffer,"%d,%f,%f,%f,%f,%f,%f,%d,%f,%f,%f,%f,%d,%f,%f,%f,%d,%f,%f", flightLog.master_state,
-      //                                           flightLog.gyro_pitch,
-      //                                           flightLog.gyro_roll,
-      //                                           flightLog.gyro_yaw,
-      //                                           flightLog.angle_pitch,
-      //                                           flightLog.angle_roll,
-      //                                           flightLog.angle_yaw,
-      //                                           flightLog.rc_engine_speed,
-      //                                           flightLog.rc_pitch,
-      //                                           flightLog.rc_roll,
-      //                                           flightLog.rc_yaw,
-      //                                           flightLog.batteryVin,
-      //                                           flightLog.rcLost,
-      //                                           flightLog.altitude,
-      //                                           flightLog.vertical_speed,
-      //                                           flightLog.ground_altitude,
-      //                                           flightLog.toogleSwitch,
-      //                                           flightLog.rc_vspeed_raw,
-      //                                           flightLog.a_net);
-      sprintf(buffer,"%f,%f,%f,%f,%f,%f,%f,%d,%f,%f,%f,%d,%f,%f",
-                                                flightLog.altitude_raw,   
-                                                flightLog.altitude,
-                                                flightLog.alt_estimate,
-                                                flightLog.vertical_speed,
-                                                flightLog.raw_pressure,
-                                                flightLog.a_net,
-                                                flightLog.altitude_setpoint,
+      sprintf(buffer,"%d,%f,%f,%f,%f,%f,%f,%d,%f,%f,%f,%f,%d,%f,%f,%f,%d,%f,%f", flightLog.master_state,
+                                                flightLog.gyro_pitch,
+                                                flightLog.gyro_roll,
+                                                flightLog.gyro_yaw,
+                                                flightLog.angle_pitch,
+                                                flightLog.angle_roll,
+                                                flightLog.angle_yaw,
                                                 flightLog.rc_engine_speed,
+                                                flightLog.rc_pitch,
+                                                flightLog.rc_roll,
+                                                flightLog.rc_yaw,
+                                                flightLog.batteryVin,
+                                                flightLog.rcLost,
+                                                flightLog.altitude,
+                                                flightLog.vertical_speed,
+                                                flightLog.ground_altitude,
+                                                flightLog.toogleSwitch,
                                                 flightLog.rc_vspeed_raw,
-                                                flightLog.rc_vspeed_filtered,
-                                                flightLog.bias,
-                                                flightLog.toogle_altitude_hold,
-                                                flightLog.temperature,
-                                                flightLog.batteryVin
-                                                );
+                                                flightLog.a_net);
+      // sprintf(buffer,"%f,%f,%f,%f,%f,%f,%f,%d,%f,%f,%f,%d,%f,%f",
+      //                                           flightLog.altitude_raw,   
+      //                                           flightLog.altitude,
+      //                                           flightLog.alt_estimate,
+      //                                           flightLog.vertical_speed,
+      //                                           flightLog.raw_pressure,
+      //                                           flightLog.a_net,
+      //                                           flightLog.altitude_setpoint,
+      //                                           flightLog.rc_engine_speed,
+      //                                           flightLog.rc_vspeed_raw,
+      //                                           flightLog.rc_vspeed_filtered,
+      //                                           flightLog.bias,
+      //                                           flightLog.toogle_altitude_hold,
+      //                                           flightLog.temperature,
+      //                                           flightLog.batteryVin
+      //                                           );
       Serial.println(buffer);
       log_timer = micros();
     }
@@ -1122,11 +1167,7 @@ void setAllEnginesSpeed(int speed){
     rightFront += rightFront * compensation;
   }
 
-  if(batteryVin < 10.5f ){
-    digitalWrite(pinBatteryLED, HIGH);
-  }else{
-    digitalWrite(pinBatteryLED, LOW);
-  }
+
 
   if(leftRear > SPEED_MAX_OUTPUT){
     leftRear = SPEED_MAX_OUTPUT;
@@ -1287,11 +1328,21 @@ void setupBarometerBoard(){
       // bmp.setOutputDataRate(BMP3_ODR_50_HZ);
     }
   #elif BARO_BOARD == BARO_BMP581
-    if (!bmp.begin(BMP5XX_ALTERNATIVE_ADDRESS, &Wire)) {
-    //if (!bmp.begin(BMP5XX_DEFAULT_ADDRESS, &Wire)) {
-      Serial.println(F("Could not find a valid BMP5xx sensor, check wiring!"));
-      while (1); 
-    }
+    #if BARO_PROTOCOL == PROTOCOL_I2C
+      if (!bmp.begin(BMP5XX_ALTERNATIVE_ADDRESS, &Wire)) {
+        Serial.println(F("Could not find a valid BMP5xx sensor, check wiring!"));
+        while (1); 
+      }
+    #elif BARO_PROTOCOL == PROTOCOL_SPI
+      while (!bmp.begin(SPI_BARO_CS, &SPI)) {
+        Serial.println(F("Could not find a valid BMP5xx sensor, check wiring!"));
+        delay(10); 
+      }
+      // if (!bmp.begin(SPI_BARO_CS, &SPI)) {
+      //   Serial.println(F("Could not find a valid BMP5xx sensor, check wiring!"));
+      //   while (1); 
+      // }
+    #endif
     Serial.println(F("BMP5xx found!"));
     Serial.println();
 
@@ -1314,10 +1365,11 @@ void setupBarometerBoard(){
 
     Serial.println(F("Enabling pressure measurement..."));
     bmp.enablePressure(true);
-
-    bmp.configureInterrupt(BMP5XX_INTERRUPT_PULSED, BMP5XX_INTERRUPT_ACTIVE_HIGH, BMP5XX_INTERRUPT_PUSH_PULL, BMP5XX_INTERRUPT_DATA_READY, true);
-    
-
+    #if BARO_PROTOCOL == PROTOCOL_I2C
+      bmp.configureInterrupt(BMP5XX_INTERRUPT_PULSED, BMP5XX_INTERRUPT_ACTIVE_HIGH, BMP5XX_INTERRUPT_PUSH_PULL, BMP5XX_INTERRUPT_DATA_READY, true);
+    #elif BARO_PROTOCOL == PROTOCOL_SPI
+      bmp.configureInterrupt(BMP5XX_INTERRUPT_PULSED, BMP5XX_INTERRUPT_ACTIVE_HIGH, BMP5XX_INTERRUPT_PUSH_PULL, BMP5XX_INTERRUPT_DATA_READY, false);
+    #endif
 
   #endif
   calibrateGroundAltitude();
@@ -1325,7 +1377,7 @@ void setupBarometerBoard(){
 
 void setupBoard()
 {
-  // delay(5000);
+  delay(5000);
   Serial.println("Setup IMU board.");
   #if IMU_BOARD == MPU6050_BOARD
     mpu.setClockSource(MPU6050_CLOCK_PLL_XGYRO);
@@ -1382,10 +1434,26 @@ void setupBoard()
       while (1); 
     }
   #elif IMU_BOARD == ISM330DHCX_BOARD
-    if (!myISM.begin(0x6B)) { //
-      Serial.println("IMU failed to initialize.");
-      while (1);
-    }
+    #if IMU_PROTOCOL == PROTOCOL_I2C
+      if (!myISM.begin(0x6B)) { //
+        Serial.println("IMU failed to initialize.");
+        while (1);
+      }
+    #elif IMU_PROTOCOL == PROTOCOL_SPI
+      while (!myISM.begin(SPI_IMU_CS)) { //
+      // if (!myISM.begin(SPI, SPISettings(4000000, MSBFIRST, SPI_MODE3), SPI_IMU_CS)) {
+
+          Serial.println("IMU failed to initialize. SPI");
+          delay(10);
+          // while (1);
+      }
+      // if (!myISM.begin(SPI_IMU_CS)) { //
+      // // if (!myISM.begin(SPI, SPISettings(4000000, MSBFIRST, SPI_MODE3), SPI_IMU_CS)) {
+
+      //     Serial.println("IMU failed to initialize. SPI");
+      //     // while (1);
+      // }
+    #endif
 
     // 1. Match your 416Hz ODR and 50Hz Cutoff Filter natively
     myISM.deviceReset();
@@ -1535,15 +1603,28 @@ void getMotion(int16_t* ax, int16_t* ay, int16_t* az, int16_t* gx, int16_t* gy, 
 }
 
 void readBatteryVoltage(){
-  // Read analog value and smooth
-  batteryADCRaw = analogRead(pinBattery);
-  batteryADC = (batteryADC * 0.999f) + ((float)batteryADCRaw * 0.001f);
-  
-  // Convert it analog PIN volts
-  batteryVinRaw = (batteryADC / 4095.0) * REFERENCE_VOLTAGE;
-
-  // Calculate the battery volts
-  batteryVin = batteryVinRaw * ( BATTERY_R1 + BATTERY_R2 ) / BATTERY_R2;
+  // Read analog value and smooth 
+  #if defined(ARDUINO_NANO_ESP32)
+    float mv = (float)analogReadMilliVolts(pinBattery);
+    batteryADC = (batteryADC * 0.999f) + (mv * 0.001f);   // keep your smoothing, now on mV
+    batteryVinRaw = batteryADC / 1000.0f;   
+  #else
+    batteryADCRaw = analogRead(pinBattery);
+    batteryADC = (batteryADC * 0.999f) + ((float)batteryADCRaw * 0.001f);
+    // Convert it analog PIN volts
+    batteryVinRaw = (batteryADC / 4095.0) * REFERENCE_VOLTAGE;
+  #endif
+                 // volts at the pin
+  batteryVin = batteryVinRaw * (BATTERY_R1 + BATTERY_R2) / BATTERY_R2;
+  if(batteryVin < 10.5f ){ 
+    digitalWrite(LED_RED, LOW);
+    digitalWrite(LED_GREEN, HIGH);
+    digitalWrite(LED_BLUE, HIGH);
+  }else{
+    digitalWrite(LED_RED, HIGH);
+    digitalWrite(LED_GREEN, HIGH);
+    digitalWrite(LED_BLUE, HIGH);
+  }
 
 }
 
@@ -1663,8 +1744,13 @@ void estimateAltitude(){
 }
 
 bool readBarometer(bool force){
-  float current_raw_altitude = 0;  
-  if(baroDataReady || force){
+  float current_raw_altitude = 0;
+  
+  #if BARO_PROTOCOL == PROTOCOL_I2C
+    if(baroDataReady || force){
+  #elif BARO_PROTOCOL == PROTOCOL_SPI
+    if(true){
+  #endif
     
     baroDataReady = false;
     
@@ -1682,13 +1768,13 @@ bool readBarometer(bool force){
         return false;
       }
       // Data is ready, perform reading
-      if (!bmp.performReading()) {
-        return false;
-      }
+      // if (!bmp.performReading()) {
+      //   return false;
+      // }
       current_raw_altitude = bmp.readAltitude(SEALEVELPRESSURE_HPA) - ground_altitude;
       temperature = bmp.readTemperature();
       #ifdef COLLECT_METRICS
-        // flightLog.raw_pressure= bmp.readPressure();
+        flightLog.raw_pressure= bmp.readPressure();
         flightLog.temperature = temperature;
       #endif
     #endif
@@ -1747,6 +1833,7 @@ uint8_t toogle3BandCRSF(int p) {                 // same thresholds as readToogl
 // 27 bytes total vs. ~70-90 for the equivalent ASCII CSV line.
 void sendTelemetry() {
   #if RC_TYPE == RC_ELRS
+    // Serial.println("Sending telemetry");
     crsf_sensor_battery_t crsfBatt = { 0 };
 
     // Values are MSB first (BigEndian)
@@ -2145,3 +2232,11 @@ void crsfTask(void*) {
     vTaskDelay(4);   // 1 ms tick, frames arrive every 2-4 ms
   }
 }
+
+void batteryTask(void*){
+  for (;;) {
+    readBatteryVoltage();
+    vTaskDelay(6);   // 1 ms tick, frames arrive every 2-4 ms
+  }
+}
+
